@@ -118,6 +118,7 @@ from strategies.orb30_strategy import ORB30Strategy
 from strategies.orb30_rvol_strategy import ORB30RvolStrategy, ORB30RvolTrailStrategy
 from strategies.banknifty_2candle_breakout_strategy import BankNifty2CandleBreakoutStrategy
 from strategies.heikin_ashi_atm_strategy import NiftyHeikinAshiATMStrategy, BankNiftyHeikinAshiATMStrategy
+from strategies.nifty_1pm_vix_strategy import Nifty1pmVixStrategy
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  STRATEGY REGISTRY — Add new strategy CLASS here (not instance)
@@ -154,6 +155,7 @@ ACTIVE_STRATEGIES = [
     BankNifty2CandleBreakoutStrategy,     # BankNifty 2-Candle BO:  9:16-15:15 first opposite-colour 1-min pair range, close breakout → SELL ATM PE/CE, 1:1 on index, 1 re-entry after SL (PAPER only)
     NiftyHeikinAshiATMStrategy,           # Nifty HA5 ATM:          9:15-15:15 5-min Heikin Ashi, 2 same-colour candles → BUY ATM CE/PE, exit on first opposite colour (PAPER only)
     BankNiftyHeikinAshiATMStrategy,       # BankNifty HA5 ATM:      same rules on BankNifty (PAPER only)
+    Nifty1pmVixStrategy,                  # Nifty 1PM VIX:          13:00 one-shot, VIX > yesterday's close → BUY ATM CE/PE in day's direction, Rs1500 SL, exit 15:10 (PAPER only)
 ]
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -239,6 +241,7 @@ def setup_logging():
         "strategy.banknifty_2candle_bo":           "banknifty_2candle_bo.log",
         "strategy.nifty_ha5_atm":                  "nifty_ha5_atm.log",
         "strategy.banknifty_ha5_atm":              "banknifty_ha5_atm.log",
+        "strategy.nifty_1pm_vix":                  "nifty_1pm_vix.log",
     }
     for name, fname in _STRAT.items():
         lg = logging.getLogger(name)
