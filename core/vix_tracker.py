@@ -127,6 +127,16 @@ class VixTracker:
     def current(self):
         return self._hub.last_price(VIX_TOKEN)
 
+    def chg_open_now(self):
+        """% change of the current VIX vs its 09:15 open, or None if unknown.
+        Used by the *_VIX scanner variants as a per-trade entry gate."""
+        try:
+            v = self.current()
+            c = _pct(v, self._open)
+            return None if c == "" else c
+        except Exception:
+            return None
+
     def _ago(self, ts: datetime, minutes: int):
         key = (ts - timedelta(minutes=minutes)).strftime("%H:%M")
         earlier = [k for k in self._minutes if k <= key]

@@ -426,6 +426,10 @@ class StockOptionsScannerRealtimeStrategy(BaseStrategy):
 
     INDEX_TOKEN = None
     LIVE_MODE   = LIVE_MODE
+    # Overridden by the *_VIX variants (strategies/stock_options_scanner_vix_strategies.py)
+    STRAT_NAME   = "STOCK_OPT_SCANNER_RT"
+    CSV_FILE     = CFG["csv_file"]
+    VIX_GATE_PCT = None     # None = no VIX gate; else min % VIX rise vs 09:15 open at entry
 
     def __init__(self, market_hub):
         super().__init__(market_hub)
@@ -447,11 +451,11 @@ class StockOptionsScannerRealtimeStrategy(BaseStrategy):
         self._ready        = False
         self._eod_done     = False
         self._last_hb      = None
-        self._vix          = VixTracker(market_hub, "STOCK_OPT_SCANNER_RT")   # log only
+        self._vix          = VixTracker(market_hub, self.STRAT_NAME)   # log only
 
     @property
     def name(self) -> str:
-        return "STOCK_OPT_SCANNER_RT"
+        return self.STRAT_NAME
 
     # ══════════════════════════════════════════════════════════════════════════
     # PRE-MARKET
@@ -499,7 +503,8 @@ class StockOptionsScannerRealtimeStrategy(BaseStrategy):
             f"[{self.name}] ready | mode={'LIVE' if LIVE_MODE else 'PAPER'} | "
             f"{len(self._stocks)} underlyings | {CFG['bar_minutes']}-min bars | "
             f"entry gate={CFG['gate_mode'] if CFG['require_entry_gate'] else 'OFF'} | "
-            f"exit={CFG['exit_mode']}"
+            f"exit={CFG['exit_mode']} | "
+            f"vix gate={'OFF' if self.VIX_GATE_PCT is None else f'>= +{self.VIX_GATE_PCT}% vs 09:15'}"
         )
         for sym in universe:
             log.info(
@@ -779,6 +784,12 @@ class StockOptionsScannerRealtimeStrategy(BaseStrategy):
                                  block=f"{why} {detail}".strip(), **meta)
                 return
             log.info(f"[{self.name}] {st.sym} {side} option context PASSED {g}")
+
+        vix_why = self._vix_block()
+        if vix_why:
+            self._log_signal(ts, st.sym, "VIX_BLOCK", side, block=vix_why, **meta)
+            log.info(f"[{self.name}] {st.sym} {side} blocked by VIX gate: {vix_why}")
+            return
 
         atr = st.atr_or_est(CFG["atr_bars"])
         if atr is None:
@@ -1246,6 +1257,18 @@ class StockOptionsScannerRealtimeStrategy(BaseStrategy):
         "ltp", "spread", "oi", "opt_volume", "rt_cost",
     ] + VIX_FIELDS
 
+    def _vix_block(self):
+        """None if the VIX gate is off or passes, else a block reason.
+        Missing VIX data blocks (no evidence of a rise = no trade)."""
+        if self.VIX_GATE_PCT is None:
+            return None
+        chg = self._vix.chg_open_now()
+        if chg is None:
+            return "vix_unavailable"
+        if chg < self.VIX_GATE_PCT:
+            return f"vix_chg_open={chg}% < {self.VIX_GATE_PCT}%"
+        return None
+
     def _log_trade(self, ts, tr, action, price, status, pnl, gross, reason):
         row = {
             "timestamp": ts.strftime("%Y-%m-%d %H:%M:%S"),
@@ -1271,7 +1294,7 @@ class StockOptionsScannerRealtimeStrategy(BaseStrategy):
         row["vix_entry"] = tr.get("vix_entry", "")
         if action != "ENTRY" and row["vix_entry"] and row.get("vix"):
             row["vix_chg_trade_pct"] = round((row["vix"] / row["vix_entry"] - 1) * 100, 3)
-        self._write_csv(CFG["csv_file"], self._TRADE_FIELDS, row)
+        self._write_csv(self.CSV_FILE, self._TRADE_FIELDS, row)
 
     def _log_signal(self, ts, sym, event, side, block="", **kw):
         row = {
@@ -1282,7 +1305,7 @@ class StockOptionsScannerRealtimeStrategy(BaseStrategy):
         for k, v in kw.items():
             row[k] = round(v, 4) if isinstance(v, float) else v
         self._write_csv(
-            CFG["csv_file"].replace("_trades.csv", "_signals.csv"),
+            self.CSV_FILE.replace("_trades.csv", "_signals.csv"),
             self._SIGNAL_FIELDS, row,
         )
 

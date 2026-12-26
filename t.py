@@ -111,6 +111,8 @@ from strategies.banknifty_candle_breakout_v2_strategy  import BankNiftyCandleBre
 from strategies.stock_options_scanner_strategy import StockOptionsScannerStrategy, UNIVERSE as STOCK_UNIVERSE
 from strategies.stock_options_scanner_realtime_strategy import StockOptionsScannerRealtimeStrategy
 from strategies.stock_options_scanner_orderflow_strategy import StockOptionsScannerOrderflowStrategy
+from strategies.stock_options_scanner_vix_strategies import (StockOptionsScannerRealtimeVixStrategy,
+                                                              StockOptionsScannerOrderflowVixStrategy)
 from strategies.stock_opt_morning_breakout_strategy import StockOptMorningBreakoutStrategy
 from strategies.orb30_strategy import ORB30Strategy
 from strategies.orb30_rvol_strategy import ORB30RvolStrategy, ORB30RvolTrailStrategy
@@ -143,6 +145,8 @@ ACTIVE_STRATEGIES = [
     StockOptionsScannerStrategy,          # Stock Opt Scanner V1:  9:30-14:45  15 stocks, bar-close 3-min thrust entry (PAPER only)
     StockOptionsScannerRealtimeStrategy,  # Stock Opt Scanner RT:  9:30-14:45  same 15 stocks, real-time tick-level volume-surge entry (PAPER only)
     StockOptionsScannerOrderflowStrategy, # Stock Opt Scanner FLOW: 9:30-14:45 same 15 stocks, book+flow imbalance only, flat Rs300 TP / Rs2000 SL (PAPER only)
+    StockOptionsScannerRealtimeVixStrategy,  # Stock Opt Scanner RT VIX (test):   RT + entry only while VIX >= +1% vs 09:15 open (PAPER only)
+    StockOptionsScannerOrderflowVixStrategy, # Stock Opt Scanner FLOW VIX (test): FLOW + entry only while VIX >= +1% vs 09:15 open (PAPER only)
     StockOptMorningBreakoutStrategy,      # Stock Opt Morning BO:   9:45-11:30 same 15 stocks, 5-min HOD/LOD break + NIFTY bias + RS, 2/3 ATR spot exits (PAPER only)
     ORB30Strategy,                        # ORB30:                  9:45-15:15 21 stocks + NIFTY + BANKNIFTY, first 30-min candle ±2 break on 30-min close, SL candle ∓5, Rs500 TP, 1 trade/instrument (PAPER only)
     ORB30RvolStrategy,                    # ORB30 RVOL (test):      ORB30 on 21 stocks only, first-30m volume >= 2x 14-day avg, candle SL, no target, hold to 15:15 (PAPER only)
@@ -473,7 +477,8 @@ def main():
                 ok = strat.pre_market(pm, stock_instruments_rolled,
                                       index_stores={"NIFTY": nifty_instruments,
                                                     "BANKNIFTY": instruments})
-            elif strat.name in ("STOCK_OPT_SCANNER_RT", "STOCK_OPT_SCANNER_FLOW"):
+            elif strat.name in ("STOCK_OPT_SCANNER_RT", "STOCK_OPT_SCANNER_FLOW",
+                                "STOCK_OPT_SCANNER_RT_VIX", "STOCK_OPT_SCANNER_FLOW_VIX"):
                 ok = strat.pre_market(pm, stock_instruments_rolled)
             elif strat.name in ("STOCK_OPT_SCANNER", "STOCK_OPT_MORNING_BO"):
                 # All use the same fixed 15-stock chain. PreMarketData is

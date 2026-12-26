@@ -236,6 +236,10 @@ class StockOptionsScannerOrderflowStrategy(BaseStrategy):
 
     INDEX_TOKEN = None
     LIVE_MODE   = LIVE_MODE
+    # Overridden by the *_VIX variants (strategies/stock_options_scanner_vix_strategies.py)
+    STRAT_NAME   = "STOCK_OPT_SCANNER_FLOW"
+    CSV_FILE     = CFG["csv_file"]
+    VIX_GATE_PCT = None     # None = no VIX gate; else min % VIX rise vs 09:15 open at entry
 
     def __init__(self, market_hub):
         super().__init__(market_hub)
@@ -257,11 +261,12 @@ class StockOptionsScannerOrderflowStrategy(BaseStrategy):
         self._ready          = False
         self._eod_done       = False
         self._last_hb         = None
-        self._vix             = VixTracker(market_hub, "STOCK_OPT_SCANNER_FLOW")   # log only
+        self._vix             = VixTracker(market_hub, self.STRAT_NAME)
+        self._vix_block_ts    = {}                # sym -> last VIX_BLOCK log time (throttle)   # log only
 
     @property
     def name(self) -> str:
-        return "STOCK_OPT_SCANNER_FLOW"
+        return self.STRAT_NAME
 
     # ══════════════════════════════════════════════════════════════════════════
     # PRE-MARKET
@@ -306,7 +311,8 @@ class StockOptionsScannerOrderflowStrategy(BaseStrategy):
             f"[{self.name}] ready | mode={'LIVE' if LIVE_MODE else 'PAPER'} | "
             f"{len(self._stocks)} underlyings | book>={CFG['book_imbalance_threshold']:.2f} "
             f"AND flow>={CFG['flow_imbalance_threshold']:.2f} | "
-            f"entry gate={'ON' if CFG['require_entry_gate'] else 'OFF'} | exit={CFG['exit_mode']}"
+            f"entry gate={'ON' if CFG['require_entry_gate'] else 'OFF'} | exit={CFG['exit_mode']} | "
+            f"vix gate={'OFF' if self.VIX_GATE_PCT is None else f'>= +{self.VIX_GATE_PCT}% vs 09:15'}"
         )
         return True
 
@@ -485,6 +491,15 @@ class StockOptionsScannerOrderflowStrategy(BaseStrategy):
                 log.debug(f"[{self.name}] {st.sym} {side} imbalance blocked by option context: {why} {g}")
                 return
             log.info(f"[{self.name}] {st.sym} {side} option context PASSED {g}")
+        vix_why = self._vix_block()
+        if vix_why:
+            # throttled: this path runs on every skewed tick
+            last = self._vix_block_ts.get(st.sym)
+            if last is None or (ts - last).total_seconds() >= 60:
+                self._vix_block_ts[st.sym] = ts
+                self._log_signal(ts, st.sym, "VIX_BLOCK", side, **meta)
+                log.info(f"[{self.name}] {st.sym} {side} blocked by VIX gate: {vix_why}")
+            return
         self._log_signal(ts, st.sym, "IMBALANCE_TRIGGER", side, **meta)
         log.info(
             f"[{self.name}] {st.sym} {side} imbalance @ {price:.2f} "
@@ -811,6 +826,18 @@ class StockOptionsScannerOrderflowStrategy(BaseStrategy):
         "timestamp", "stock", "event", "side", "book", "flow",
     ] + VIX_FIELDS
 
+    def _vix_block(self):
+        """None if the VIX gate is off or passes, else a block reason.
+        Missing VIX data blocks (no evidence of a rise = no trade)."""
+        if self.VIX_GATE_PCT is None:
+            return None
+        chg = self._vix.chg_open_now()
+        if chg is None:
+            return "vix_unavailable"
+        if chg < self.VIX_GATE_PCT:
+            return f"vix_chg_open={chg}% < {self.VIX_GATE_PCT}%"
+        return None
+
     def _log_trade(self, ts, tr, action, price, status, pnl, gross, reason):
         row = {
             "timestamp": ts.strftime("%Y-%m-%d %H:%M:%S"),
@@ -833,7 +860,7 @@ class StockOptionsScannerOrderflowStrategy(BaseStrategy):
         row["vix_entry"] = tr.get("vix_entry", "")
         if action != "ENTRY" and row["vix_entry"] and row.get("vix"):
             row["vix_chg_trade_pct"] = round((row["vix"] / row["vix_entry"] - 1) * 100, 3)
-        self._write_csv(CFG["csv_file"], self._TRADE_FIELDS, row)
+        self._write_csv(self.CSV_FILE, self._TRADE_FIELDS, row)
 
     def _log_signal(self, ts, sym, event, side, **kw):
         row = {
@@ -844,7 +871,7 @@ class StockOptionsScannerOrderflowStrategy(BaseStrategy):
         for k, v in kw.items():
             row[k] = round(v, 4) if isinstance(v, float) else v
         self._write_csv(
-            CFG["csv_file"].replace("_trades.csv", "_signals.csv"),
+            self.CSV_FILE.replace("_trades.csv", "_signals.csv"),
             self._SIGNAL_FIELDS, row,
         )
 
