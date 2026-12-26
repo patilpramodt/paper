@@ -217,6 +217,18 @@ May/July gap is regime rather than configuration. The stop-width finding
 is the more solid of the two because it holds when the trades are sliced
 by width rather than by month. Re-measure after 20-30 trades on this
 sizing before treating any of it as settled.
+
+RULES CHANGED 2026-12-26 (paper only; supersedes the notes above and below)
+--------------------------------------------------------------
+  2-year test: /home/trader/backtest_data/bb_stoch_dec2026/. Few trades
+  (about 3 a month), so not proven.
+  * No target. Exits: stop, or square-off at 15:15.
+  * Stop: ATR stop as before. Once the best profit reaches trail_start_rs
+    (Rs3000) the stop moves to the entry price, then up trail_step_rs
+    (Rs3000) for each further Rs3000 of profit.
+  * Volume filter removed (an index has no volume; vol_ratio is still logged).
+  * PCR level and movement logged on every trade, never blocking one.
+  * CSV column "rules" = "2026-12-26" marks trades made under these rules.
 """
 
 import csv
@@ -232,7 +244,9 @@ import numpy as np
 import pandas as pd
 
 from core.base_strategy import BaseStrategy
+from core.csv_log import append_row
 from core.instruments import get_atm_strike
+from core.pcr_move import pcr_fields
 
 # BankNifty NSE index token — fixed Zerodha instrument token (260105).
 # Used exclusively in _seed_historical_buffer() to fetch prior-session
@@ -314,9 +328,8 @@ CFG = {
     "bb_bw_pctile"       : 60,      # demand BW above this percentile of recent BW
     "bb_bw_min_history"  : 15,      # below this many bars, fall back to the fixed floor
 
-    # Volume filter
+    # Volume ratio (logged only since 2026-12-26)
     "vol_avg_period"     : 10,
-    "vol_mult"           : 0.85,
 
     # VWAP
     "vwap_buffer"        : 10.0,    # allow entry within N pts of VWAP
@@ -343,7 +356,6 @@ CFG = {
     # sat ~120 premium points away, which was reachable at VIX 18 but not
     # at VIX 12. A 1:1.6 target at ~50% win rate has positive expectancy;
     # a 1:2.5 target at 27% does not.
-    "atr_tp_mult"        : 2.7,
     # BUG FIX (ATR unit mismatch): `atr` computed by _compute_atr(df, ...) is
     # measured on the 5-min BankNifty INDEX candle buffer, i.e. raw index
     # points (typically 60-150+ on BankNifty) -- NOT option premium points.
@@ -364,19 +376,13 @@ CFG = {
     # the losing width on every normal-ATR day, undoing the fix above.
     "sl_min"             : 12.0,
     "sl_max"             : 55.0,
-    "tp_min"             : 20.0,
-    "tp_max"             : 110.0,
 
-    # Bug 23 fix — trail thresholds expressed as a FRACTION OF THIS
-    # TRADE'S OWN RISK, not as a flat point count. With an adaptive SL, a
-    # flat 25-pt arm meant the trail armed at 0.45R on a wide-stop day and
-    # at 1.1R on a narrow-stop day. The absolute values below are now
-    # floors; the effective threshold is
-    #     max(trail_arm, trail_arm_sl_frac * trade.sl_pts)
-    "trail_arm"          : 18.0,    # absolute floor for the breakeven arm
-    "trail_arm_sl_frac"  : 0.60,    # arm breakeven at 0.60R
-    "trail_step"         : 12.0,    # absolute floor for each trail increment
-    "trail_step_sl_frac" : 0.35,    # then ratchet every 0.35R
+    # Trailing stop in rupees per trade (2026-12-26): at trail_start_rs the
+    # stop moves to entry, then up by trail_step_rs per further trail_step_rs.
+    # Tighter trails (from Rs1500) cut the winners that pay for the losses.
+    "trail_start_rs"     : 3000.0,
+    "trail_step_rs"      : 3000.0,
+    "rules_version"      : "2026-12-26",
 
     # Bug 17/18 fix: spread/slippage now modeled from the option's own
     # premium instead of a single flat constant borrowed from Nifty's
@@ -484,13 +490,6 @@ def _validate_cfg() -> None:
             "range on normal days and will be hit by noise regardless of "
             "signal quality. See Bug 20 in the module docstring.",
             CFG["sl_max"], typical_prem_atr,
-        )
-
-    if CFG["atr_tp_mult"] <= CFG["atr_sl_mult"]:
-        log.warning(
-            "[BB_STOCH] atr_tp_mult (%.2f) <= atr_sl_mult (%.2f): target is "
-            "closer than the stop, so R:R is below 1:1.",
-            CFG["atr_tp_mult"], CFG["atr_sl_mult"],
         )
 
     if not (CFG["enable_breakout_mode"] or CFG["enable_bounce_mode"]
@@ -793,16 +792,6 @@ def evaluate_signal(df: pd.DataFrame,
     if bb["squeeze"]:
         return {"action": "HOLD", "blocked_by": "bb_squeeze", **base}
 
-    # Gate 2: Volume
-    if vol_ratio == -1.0:
-        vol_ok = True   # data unavailable -- bypass
-        log.debug("[BB_STOCH] Volume data unavailable -- vol filter bypassed")
-    else:
-        vol_ok = round(vol_ratio, 4) >= CFG["vol_mult"]
-
-    if not vol_ok:
-        return {"action": "HOLD", "blocked_by": "volume_low", **base}
-
     # Gate 3: VWAP bias
     if vwap and vwap > 0:
         above_vwap = close >= (vwap - CFG["vwap_buffer"])
@@ -910,13 +899,13 @@ def evaluate_signal(df: pd.DataFrame,
 class BBTrade:
     __slots__ = (
         "symbol", "token", "option_type", "qty",
-        "entry", "sl", "target", "sl_pts", "tp_pts",
+        "entry", "sl", "sl_pts", "best_pts", "pcr",
         "trail_stage", "spot", "atr", "timestamp",
         "exit_pending", "last_exit_ts", "order_id", "slip",
     )
 
     def __init__(self, symbol, token, opt_type, ltp, qty,
-                 spot, sl_pts, tp_pts, atr, slip):
+                 spot, sl_pts, atr, slip):
         # Bug 18 fix: `slip` is now computed by the caller (_execute_fill)
         # from _estimate_spread(ltp)/2, floored at CFG["slippage_min"] --
         # not a single flat constant reused across BankNifty and Nifty's
@@ -932,9 +921,9 @@ class BBTrade:
         self.entry       = round(ltp + slip, 2)
         # Bug 8 fix: anchor SL/TP to actual fill price
         self.sl          = round(self.entry - sl_pts, 2)
-        self.target      = round(self.entry + tp_pts, 2)
         self.sl_pts      = sl_pts
-        self.tp_pts      = tp_pts
+        self.best_pts    = 0.0
+        self.pcr         = {}
         self.trail_stage = 0
         self.spot        = spot
         self.atr         = atr
@@ -956,6 +945,12 @@ def _csv_append(filepath: str, row: dict):
         if not exists:
             w.writeheader()
         w.writerow(row)
+
+
+def _trade_csv(filepath: str, row: dict):
+    """Entry/exit CSVs: new columns are added to an existing file's header."""
+    os.makedirs(os.path.dirname(filepath), exist_ok=True)
+    append_row(filepath, list(row.keys()), row)
 
 
 # ============================================================
@@ -1544,19 +1539,7 @@ class BBStochStrategy(BaseStrategy):
         atr  = sig.get("atr", 0)
         spot = sig.get("close", 0)
 
-        sl_pts, tp_pts = self._compute_sl_tp(ltp, atr)
-
-        # Bug 17 fix: was `ltp * 0.03` uncapped -- scaled linearly with
-        # premium while tp_pts is capped in absolute points, so every
-        # high-premium BankNifty setup failed this gate. See
-        # _estimate_spread() for the full explanation.
-        est_spread = _estimate_spread(ltp)
-        if tp_pts > 0 and (est_spread / tp_pts) > 0.40:
-            log.warning(
-                f"[BB_STOCH] Spread {est_spread:.1f} too large vs TP {tp_pts:.1f} -- skipping"
-            )
-            self.unsubscribe_option(token)
-            return
+        sl_pts = self._compute_sl(ltp, atr)
 
         if not self._acquire_slot():
             log.warning("[BB_STOCH] Trade slot blocked -- another live strategy has a position")
@@ -1585,7 +1568,7 @@ class BBStochStrategy(BaseStrategy):
 
         # Recompute sl/tp from actual fill (live fill may differ from ref ltp)
         if LIVE_MODE and abs(entry_ltp - ltp) > 0.5:
-            sl_pts, tp_pts = self._compute_sl_tp(entry_ltp, atr)
+            sl_pts = self._compute_sl(entry_ltp, atr)
 
         # Bug 18 fix: per-trade half-spread, sized to what was actually
         # traded (not a flat constant shared across BankNifty/Nifty).
@@ -1599,11 +1582,12 @@ class BBStochStrategy(BaseStrategy):
             qty      = CFG["quantity"],
             spot     = spot,
             sl_pts   = sl_pts,
-            tp_pts   = tp_pts,
             atr      = atr,
             slip     = slip,
         )
         trade.order_id = order_id_str
+
+        trade.pcr = pcr_fields("banknifty", opt, _now_ist())
 
         with self._lock:
             self._trade        = trade
@@ -1612,7 +1596,6 @@ class BBStochStrategy(BaseStrategy):
         self._trades_today += 1
         self._persist_buf.clear()   # Bug 2 fix
 
-        rr        = round(tp_pts / sl_pts, 2) if sl_pts else 0
         mode_tag  = "LIVE" if LIVE_MODE else "PAPER"
         delay_str = (f" [pending_delay={pending_delay_ms:.0f}ms]"
                      if pending_delay_ms is not None else "")
@@ -1620,13 +1603,14 @@ class BBStochStrategy(BaseStrategy):
         log.info(
             f"[BB_STOCH] [{mode_tag}] ENTRY {opt} | {tsym} | "
             f"Fill={trade.entry:.2f} LTP={ltp:.2f}{delay_str} | "
-            f"SL={trade.sl:.2f}(-{sl_pts:.1f}) TP={trade.target:.2f}(+{tp_pts:.1f}) | "
-            f"RR=1:{rr} ATR={atr:.1f} | buy_order={order_id_str} | "
+            f"SL={trade.sl:.2f}(-{sl_pts:.1f}) no target | "
+            f"PCR={trade.pcr['pcr']} {trade.pcr['pcr_move']} supports={trade.pcr['pcr_supports']} | "
+            f"ATR={atr:.1f} | buy_order={order_id_str} | "
             f"Mode={sig.get('mode', '?')} BB-BW={sig['bb'].get('bw_pct', 0)*100:.2f}%"
         )
 
         bb = sig.get("bb", {})
-        _csv_append(CFG["entry_csv"], {
+        _trade_csv(CFG["entry_csv"], {
             "timestamp"        : trade.timestamp,
             "symbol"           : tsym,
             "opt_type"         : opt,
@@ -1634,10 +1618,10 @@ class BBStochStrategy(BaseStrategy):
             "ltp"              : ltp,
             "fill"             : trade.entry,
             "sl"               : trade.sl,
-            "target"           : trade.target,
+            "target"           : "",
             "sl_pts"           : sl_pts,
-            "tp_pts"           : tp_pts,
-            "rr"               : rr,
+            "tp_pts"           : "",
+            "rr"               : "",
             "spot"             : spot,
             "atr"              : atr,
             "exec_mode"        : mode_tag,
@@ -1659,6 +1643,8 @@ class BBStochStrategy(BaseStrategy):
                                   if self._hub.session_vwap.value is not None else "N/A"),
             "pending_delay_ms" : (round(pending_delay_ms, 0)
                                   if pending_delay_ms is not None else ""),
+            "rules"            : CFG["rules_version"],
+            **trade.pcr,
         })
 
     # ----------------------------------------------------------
@@ -1723,63 +1709,31 @@ class BBStochStrategy(BaseStrategy):
             return
         pnl_pts = ltp - trade.entry
         self._update_trail(trade, ltp, pnl_pts)
-        if ltp >= trade.target:
-            self._close_trade(ltp, "TARGET")
-        elif ltp <= trade.sl:
-            self._close_trade(ltp, "SL")
-
-    @staticmethod
-    def _trail_levels(trade: BBTrade) -> Tuple[float, float]:
-        """
-        Bug 23 fix — trail thresholds as a fraction of THIS trade's risk.
-
-        Returns (arm_pts, step_pts). With an ATR-adaptive stop, a flat
-        25-pt arm meant the breakeven trail engaged at 0.45R on a
-        wide-stop day and at 1.1R on a narrow-stop day — i.e. the trail
-        was doing a different job every trade. Expressing both as a
-        fraction of sl_pts makes the behaviour identical in R terms
-        regardless of the day's volatility, with the absolute CFG values
-        surviving as floors so a very tight stop can't produce a trail
-        that fires inside the spread.
-        """
-        arm  = max(float(CFG["trail_arm"]),
-                   float(CFG["trail_arm_sl_frac"]) * trade.sl_pts)
-        step = max(float(CFG["trail_step"]),
-                   float(CFG["trail_step_sl_frac"]) * trade.sl_pts)
-        return round(arm, 2), round(step, 2)
+        if ltp <= trade.sl:
+            self._close_trade(ltp, "TRAIL_SL" if trade.trail_stage else "SL")
 
     def _update_trail(self, trade: BBTrade, ltp: float, pnl_pts: float):
         """
-        Bug 9 fix: trail SL to entry + slippage so exit at trail SL
-        yields net P&L = 0 (true breakeven), not -slippage.
-
-        Bug 23 fix: arm/step distances now scale with the trade's own
-        sl_pts — see _trail_levels().
+        Rupee trail (2026-12-26). Stage 1 at trail_start_rs: stop = entry.
+        Each further trail_step_rs of best profit lifts it by trail_step_rs.
+        The stop only moves up.
         """
-        arm_pts, step_pts = self._trail_levels(trade)
-
-        if pnl_pts >= arm_pts and trade.trail_stage == 0:
-            # Bug 18 fix: use this trade's own stored slip (matches what
-            # was charged on entry / will be charged on exit) instead of
-            # the flat CFG["slippage"] constant, so breakeven is exact.
-            new_sl = round(trade.entry + trade.slip, 2)
-            if new_sl > trade.sl:
-                trade.sl          = new_sl
-                trade.trail_stage = 1
-                log.info(
-                    f"[BB_STOCH] Trail -> BE | SL={trade.sl:.2f} "
-                    f"| armed at {arm_pts:.1f}pts ({arm_pts / trade.sl_pts:.2f}R)"
-                )
-        elif pnl_pts > arm_pts and trade.trail_stage >= 1:
-            new_stage = int((pnl_pts - arm_pts) / step_pts) + 1
-            if new_stage > trade.trail_stage:
-                inc               = (new_stage - trade.trail_stage) * step_pts
-                trade.sl          = round(trade.sl + inc, 2)
-                trade.trail_stage = new_stage
-                log.info(
-                    f"[BB_STOCH] Trail stage {new_stage} | SL={trade.sl:.2f} "
-                    f"| step={step_pts:.1f}pts"
-                )
+        if pnl_pts <= trade.best_pts:
+            return
+        trade.best_pts = pnl_pts
+        best_rs = pnl_pts * trade.qty
+        if best_rs < CFG["trail_start_rs"]:
+            return
+        stage = int((best_rs - CFG["trail_start_rs"]) // CFG["trail_step_rs"]) + 1
+        if stage <= trade.trail_stage:
+            return
+        trade.trail_stage = stage
+        locked_rs = (stage - 1) * CFG["trail_step_rs"]
+        trade.sl  = max(trade.sl, round(trade.entry + locked_rs / trade.qty, 2))
+        log.info(
+            f"[BB_STOCH] Trail stage {stage} | best=Rs{best_rs:.0f} | "
+            f"SL={trade.sl:.2f} (locks Rs{locked_rs:.0f} before exit slippage)"
+        )
 
     def _close_trade(self, ltp: float, reason: str):
         """Bug 3 fix: atomically claim self._trade at the top."""
@@ -1801,7 +1755,7 @@ class BBStochStrategy(BaseStrategy):
         rr_act  = round(pnl_pts / trade.sl_pts, 2) if trade.sl_pts else 0
 
         self._daily_pnl += pnl_rs
-        if reason == "SL":
+        if reason in ("SL", "TRAIL_SL"):
             self._last_sl_time = time_module.time()
 
         # Use retry-aware sell: checks position status before each retry so we
@@ -1816,7 +1770,7 @@ class BBStochStrategy(BaseStrategy):
         self._release_slot()
 
         mode_tag = "LIVE" if LIVE_MODE else "PAPER"
-        tag      = "[TARGET]" if reason == "TARGET" else ("[SL]" if reason == "SL" else "[EXIT]")
+        tag      = "[SL]" if reason in ("SL", "TRAIL_SL") else "[EXIT]"
         log.info(
             f"[BB_STOCH] [{mode_tag}] {tag} {trade.option_type} | {trade.symbol} | {reason} | "
             f"RawTick={ltp:.2f} Slip={slip:.2f} Exit={exit_px:.2f} | "
@@ -1838,14 +1792,18 @@ class BBStochStrategy(BaseStrategy):
             "pnl_rs"      : pnl_rs,
             "rr_actual"   : rr_act,
             "sl_pts"      : trade.sl_pts,
-            "tp_pts"      : trade.tp_pts,
+            "tp_pts"      : "",
             "reason"      : reason,
             "trail_stage" : trade.trail_stage,
             "day_pnl_rs"  : round(self._daily_pnl, 2),
             "exec_mode"   : mode_tag,
             "sell_order"  : sell_order_id,
+            "rules"       : CFG["rules_version"],
+            "best_rs"     : round(trade.best_pts * trade.qty, 2),
+            **trade.pcr,
+            "pcr_exit"    : pcr_fields("banknifty", trade.option_type, _now_ist())["pcr"],
         }
-        _csv_append(CFG["exit_csv"], result)
+        _trade_csv(CFG["exit_csv"], result)
         self._results.append(result)
 
         if self._daily_pnl <= -abs(CFG["max_daily_loss"]):
@@ -1889,19 +1847,14 @@ class BBStochStrategy(BaseStrategy):
     # HELPERS
     # ----------------------------------------------------------
 
-    def _compute_sl_tp(self, ltp: float, atr: float) -> Tuple[float, float]:
+    def _compute_sl(self, ltp: float, atr: float) -> float:
         # BUG FIX: `atr` is raw 5-min BankNifty INDEX-point ATR, not option
         # premium-point ATR. Scale it down before using it as a premium SL/TP
         # distance -- see premium_atr_scale comment in CFG above.
         premium_atr = atr * CFG["premium_atr_scale"] if atr > 0 else 0.0
         sl_pts = float(premium_atr * CFG["atr_sl_mult"]) if premium_atr > 0 else CFG["sl_min"]
-        tp_pts = float(premium_atr * CFG["atr_tp_mult"]) if premium_atr > 0 else CFG["tp_min"]
         raw_sl = sl_pts
         sl_pts = max(CFG["sl_min"], min(sl_pts, CFG["sl_max"]))
-        tp_pts = max(CFG["tp_min"], min(tp_pts, CFG["tp_max"]))
-        if self._dte == 0:
-            tp_pts = max(CFG["tp_min"], tp_pts * 0.75)
-        rr = round(tp_pts / sl_pts, 2) if sl_pts else 0
 
         # Bug 20 diagnostic: sl_in_atr is the number that actually predicts
         # whether this trade can survive normal noise. Below ~1.0 the stop
@@ -1913,7 +1866,7 @@ class BBStochStrategy(BaseStrategy):
         clamped   = "CLAMPED " if abs(raw_sl - sl_pts) > 0.01 else ""
         log.info(
             f"[BB_STOCH] SL/TP | ATR={atr:.1f} PremiumATR={premium_atr:.1f} "
-            f"SL_pts={sl_pts:.1f} TP_pts={tp_pts:.1f} RR=1:{rr} "
+            f"SL_pts={sl_pts:.1f} "
             f"| {clamped}SL={sl_in_atr}x premiumATR"
         )
         if 0 < sl_in_atr < 1.0:
@@ -1922,7 +1875,7 @@ class BBStochStrategy(BaseStrategy):
                 "range. Expect noise stop-outs independent of signal quality. "
                 "See Bug 20.", sl_in_atr,
             )
-        return sl_pts, tp_pts
+        return sl_pts
 
     @staticmethod
     def _to_df(candles: list) -> pd.DataFrame:
